@@ -28,6 +28,10 @@ type Client struct {
 	maxRetries int
 	baseDelay  time.Duration
 	maxDelay   time.Duration
+
+	// heartbeatEvery overrides tradeHeartbeatEvery; zero means the default.
+	// Only tests set it.
+	heartbeatEvery time.Duration
 }
 
 type config struct {

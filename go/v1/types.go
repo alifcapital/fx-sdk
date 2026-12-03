@@ -340,10 +340,11 @@ func (e *TradeEvent) Cal() error {
 // error recorded, and RetryUnsettled re-runs the handler until it succeeds.
 //
 // IMPORTANT: the handler MUST be idempotent. The same trade
-// (trade_id, order_id, trading_day) may be presented more than once — on Core
-// redelivery after a reconnect, or on retry after a failure or restart. The
-// partner's account movement must no-op if it has already been applied for that
-// trade.
+// (trade_id, order_id, trading_day) may be presented more than once — when the
+// trade reaches the SDK again (ReconcileOrders, a repeated notification), or on
+// retry after a failure or restart — and RetryUnsettled may run it while the
+// stream's settlement goroutine is running the same trade. The partner's
+// account movement must no-op if it has already been applied for that trade.
 type TradeEventHandler func(ctx context.Context, event *TradeEvent) error
 
 // GetTradesParams selects the window of Core-side trades to fetch: one day,

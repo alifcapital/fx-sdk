@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/alifcapital/fx-sdk/go/forexv1"
@@ -18,17 +19,42 @@ import (
 //  2. Insert the trade into the local trades table.
 //  3. Update the order: decrement remaining_quantity by the filled
 //     amount and apply the new status reported by the Core.
-//  4. Invoke the caller-supplied handler so the partner can run its own
-//     account movements (debit/credit) using the enriched event.
+//  4. Ack the trade to the Core.
+//  5. Hand the event to a separate settlement goroutine, which invokes the
+//     caller-supplied handler so the partner can run its own account movements
+//     (debit/credit) using the enriched event.
+//
+// The handler does not run in the stream's read loop. It used to, and a slow
+// handler (a call to the bank's core system, say) held up the ack of every
+// trade queued behind it: on a burst of fills the later acks reached the Core
+// after its acknowledgement window had closed, and those trades stayed
+// recorded there as never acknowledged.
 //
 // The call blocks until ctx is cancelled or the stream returns a non-retryable
 // error. A subscription is long-lived, so transient gRPC errors and clean
 // server-side EOFs trigger a backoff-and-reconnect indefinitely (maxRetries
 // bounds per-call unary retries, not the lifetime of a stream).
 func (c *Client) SubscribeTrades(ctx context.Context, handler TradeEventHandler) error {
+	// One settlement goroutine for the whole subscription, across reconnects,
+	// so trades are settled in the order they arrived. It stops taking new
+	// trades when the subscription ends and is waited for only to finish the
+	// one in hand; anything still queued stays settled = FALSE in the database
+	// and RetryUnsettled picks it up.
+	settleQ := make(chan *TradeEvent, settleQueueLen)
+	stop := make(chan struct{})
+	settlerDone := make(chan struct{})
+	go func() {
+		defer close(settlerDone)
+		c.settleLoop(ctx, handler, settleQ, stop)
+	}()
+	defer func() {
+		close(stop)
+		<-settlerDone
+	}()
+
 	attempt := 0
 	for {
-		err := c.runTradeStream(ctx, handler, &attempt)
+		err := c.runTradeStream(ctx, settleQ, &attempt)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -48,6 +74,37 @@ func (c *Client) SubscribeTrades(ctx context.Context, handler TradeEventHandler)
 	}
 }
 
+// tradeHeartbeatEvery is how often an otherwise quiet Trade stream sends an
+// empty TradeRequest to the Core.
+//
+// The load balancer in front of the Core closes a stream that carried no data
+// for an hour, and HTTP/2 keepalive PINGs do not count: it answers them itself
+// and forwards nothing. A partner with no trades for an hour therefore lost
+// its stream every hour (RST_STREAM / PROTOCOL_ERROR), and a trade notified at
+// that moment lost its ack. An empty request is real data on both legs of the
+// path, so it keeps the stream open; the Core recognises it and drops it.
+const tradeHeartbeatEvery = 5 * time.Minute
+
+// settleQueueLen is how many stored-and-acked trades may wait for the handler.
+// A trade that does not fit is not lost: it is already stored with
+// settled = FALSE, which is what RetryUnsettled looks for.
+const settleQueueLen = 1024
+
+// settleLoop runs the partner handler for the trades the stream has stored and
+// acked, one at a time, until stop is closed or ctx is done.
+func (c *Client) settleLoop(ctx context.Context, handler TradeEventHandler, q <-chan *TradeEvent, stop <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case event := <-q:
+			c.settle(ctx, handler, event)
+		}
+	}
+}
+
 // runTradeStream opens one bidirectional TradeService stream and processes
 // trades until a Recv or Send error. It resets *attempt once the server accepts
 // the stream, so a connection that re-establishes successfully starts its next
@@ -57,14 +114,17 @@ func (c *Client) SubscribeTrades(ctx context.Context, handler TradeEventHandler)
 //
 //  1. received & stored — persistTrade writes the trade durably. Only after
 //     this succeeds do we ack the Core, so the ack means "I have it", not "I
-//     settled it". A persist failure skips the ack and the Core redelivers.
+//     settled it". A persist failure skips the ack. The Core does not send the
+//     trade again on its own, so the trade reaches the SDK later through
+//     ReconcileOrders, and the Core records this side as never acknowledged.
 //  2. settled — the partner handler (account movement) ran successfully. This
-//     is tracked locally on the trades row, independent of the ack.
+//     is tracked locally on the trades row, independent of the ack, and runs
+//     off this loop (see SubscribeTrades), so it never delays the next ack.
 //
-// Redelivery is safe: persistTrade inserts ON CONFLICT DO NOTHING and reports
-// whether the trade was already settled, so a redelivered-but-settled trade is
-// only re-acked, never re-decremented or re-settled.
-func (c *Client) runTradeStream(ctx context.Context, handler TradeEventHandler, attempt *int) error {
+// A trade arriving twice is safe: persistTrade inserts ON CONFLICT DO NOTHING
+// and reports whether the trade was already settled, so a repeated, settled
+// trade is only re-acked, never re-decremented or re-settled.
+func (c *Client) runTradeStream(ctx context.Context, settleQ chan<- *TradeEvent, attempt *int) error {
 	stream, err := c.trade.Trade(ctx)
 	if err != nil {
 		return err
@@ -76,6 +136,20 @@ func (c *Client) runTradeStream(ctx context.Context, handler TradeEventHandler, 
 		return err
 	}
 	*attempt = 0
+
+	// Two goroutines write to the stream now — this loop's acks and the
+	// heartbeat — and gRPC allows only one SendMsg at a time, so every send
+	// goes through sendMu.
+	var sendMu sync.Mutex
+	send := func(req *forexv1.TradeRequest) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(req)
+	}
+	stopBeat := make(chan struct{})
+	defer close(stopBeat)
+	go c.tradeHeartbeat(send, stopBeat)
+
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
@@ -86,7 +160,7 @@ func (c *Client) runTradeStream(ctx context.Context, handler TradeEventHandler, 
 		if perr != nil {
 			log.Printf("fx-sdk: persist trade trade_id=%d day=%s order_id=%d: %v\n",
 				resp.GetId(), resp.GetTradingDay(), resp.GetOrderId(), perr)
-			continue // not stored → no ack → Core redelivers
+			continue // not stored → no ack; ReconcileOrders brings the trade in later
 		}
 
 		// The trade is durably stored. Ack it as received, independent of
@@ -97,7 +171,7 @@ func (c *Client) runTradeStream(ctx context.Context, handler TradeEventHandler, 
 			TradingDay: resp.TradingDay,
 			PartnerId:  resp.PartnerId,
 		}
-		if serr := stream.Send(ack); serr != nil {
+		if serr := send(ack); serr != nil {
 			return serr
 		}
 		if _, err := c.db.Exec(ctx,
@@ -107,10 +181,38 @@ func (c *Client) runTradeStream(ctx context.Context, handler TradeEventHandler, 
 		}
 
 		// Settlement is its own state. Skip if a prior delivery already settled
-		// it; otherwise run the handler. A failure leaves settled = FALSE for
-		// RetryUnsettled to pick up — it is never lost.
+		// it; otherwise queue it for the settlement goroutine. A full queue or
+		// a failing handler leaves settled = FALSE for RetryUnsettled to pick
+		// up — it is never lost.
 		if !settled {
-			c.settle(ctx, handler, event)
+			select {
+			case settleQ <- event:
+			default:
+				log.Printf("fx-sdk: settlement queue full, trade_id=%d day=%s order_id=%d left for RetryUnsettled\n",
+					event.TradeId, event.TradingDay, event.OrderId)
+			}
+		}
+	}
+}
+
+// tradeHeartbeat sends an empty TradeRequest every tradeHeartbeatEvery until
+// stop is closed. A failed send ends it quietly: the stream is broken, and the
+// read loop's Recv fails too and reconnects.
+func (c *Client) tradeHeartbeat(send func(*forexv1.TradeRequest) error, stop <-chan struct{}) {
+	every := c.heartbeatEvery
+	if every <= 0 {
+		every = tradeHeartbeatEvery
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			if err := send(&forexv1.TradeRequest{}); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -155,8 +257,8 @@ func (c *Client) markSettled(ctx context.Context, event *TradeEvent) {
 
 // RetryUnsettled re-runs the settlement handler for every trade that was stored
 // but not yet settled — e.g. the handler failed, or the process crashed after
-// the trade was acked but before settlement completed. The local settled flag,
-// not Core redelivery, is the source of truth for "money still needs to move",
+// the trade was acked but before settlement completed. The local settled flag
+// is the source of truth for "money still needs to move",
 // so this is the mechanism that guarantees a failed settlement is eventually
 // retried even on a healthy, never-reconnecting stream.
 //
