@@ -20,6 +20,10 @@ CREATE TABLE client_orders (
     order_day               DATE NOT NULL DEFAULT (NOW() AT TIME ZONE INTERVAL '+05:00')::date,
     ref_id                  BIGSERIAL,
     order_id                BIGINT,
+    -- when the order was handed to the Core, set BEFORE the request goes out.
+    -- NULL = never sent. A Pending row with sent_at and no order_id is an order
+    -- whose answer was lost: it may be live in the Core.
+    sent_at                 TIMESTAMPTZ,
     side                    SMALLINT NOT NULL,
     segment                 SMALLINT NOT NULL,
     status                  SMALLINT NOT NULL DEFAULT 1,
@@ -49,6 +53,14 @@ CREATE TABLE client_orders (
 -- ALTER TABLE client_orders ADD COLUMN IF NOT EXISTS order_type SMALLINT NOT NULL DEFAULT 1;
 -- ALTER TABLE client_orders ADD COLUMN IF NOT EXISTS counterparty_segment SMALLINT NOT NULL DEFAULT 0;
 -- ALTER TABLE client_orders ALTER COLUMN limit_rate DROP NOT NULL;
+
+-- Migration for databases created before sent_at existed. The column must be
+-- there BEFORE the new SDK starts: every order insert writes it. Run the UPDATE
+-- once, before the first CreateOrder: rows already there were all sent, and left
+-- NULL they would look unsent. Do not re-run it afterwards, it would mark
+-- created but unsent orders as sent.
+-- ALTER TABLE client_orders ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ;
+-- UPDATE client_orders SET sent_at = submitted_at WHERE sent_at IS NULL;
 
 CREATE TABLE client_trades (
     -- The Core's execution time for this fill, written from the trade event --

@@ -117,6 +117,8 @@ func (c *Client) settleLoop(ctx context.Context, handler TradeEventHandler, q <-
 //     settled it". A persist failure skips the ack. The Core does not send the
 //     trade again on its own, so the trade reaches the SDK later through
 //     ReconcileOrders, and the Core records this side as never acknowledged.
+//     A trade that was stored but not acked, because the stream or the process
+//     went down in between, is acked on the next stream (sendMissedAcks).
 //  2. settled — the partner handler (account movement) ran successfully. This
 //     is tracked locally on the trades row, independent of the ack, and runs
 //     off this loop (see SubscribeTrades), so it never delays the next ack.
@@ -150,6 +152,10 @@ func (c *Client) runTradeStream(ctx context.Context, settleQ chan<- *TradeEvent,
 	defer close(stopBeat)
 	go c.tradeHeartbeat(send, stopBeat)
 
+	if err := c.sendMissedAcks(ctx, send); err != nil {
+		return err
+	}
+
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
@@ -174,11 +180,7 @@ func (c *Client) runTradeStream(ctx context.Context, settleQ chan<- *TradeEvent,
 		if serr := send(ack); serr != nil {
 			return serr
 		}
-		if _, err := c.db.Exec(ctx,
-			"UPDATE client_trades SET ack = TRUE, updated_at = NOW() WHERE trading_day = $1 AND trade_id = $2 AND order_id = $3",
-			event.TradingDay, event.TradeId, event.OrderId); err != nil {
-			log.Printf("fx-sdk: mark trade ack trade_id=%d: %v\n", event.TradeId, err)
-		}
+		c.markAcked(ctx, event.TradingDay, event.TradeId, event.OrderId)
 
 		// Settlement is its own state. Skip if a prior delivery already settled
 		// it; otherwise queue it for the settlement goroutine. A full queue or
@@ -192,6 +194,64 @@ func (c *Client) runTradeStream(ctx context.Context, settleQ chan<- *TradeEvent,
 					event.TradeId, event.TradingDay, event.OrderId)
 			}
 		}
+	}
+}
+
+// ackWindow is how long the Core waits for an ack before it records the side as
+// not acknowledged. An ack sent later changes nothing there.
+const ackWindow = 15 * time.Minute
+
+// sendMissedAcks acknowledges the trades that were stored but not acked,
+// because the process or the stream went down in between. The Core does not
+// send such a trade again, so nothing else would prompt the ack.
+//
+// A failed query is only logged: it must not keep the stream from delivering
+// new trades. The returned error is the stream's own.
+func (c *Client) sendMissedAcks(ctx context.Context, send func(*forexv1.TradeRequest) error) error {
+	type missedAck struct {
+		TradingDay string
+		TradeId    int64
+		OrderId    int64
+		Side       int32
+		PartnerId  string
+	}
+	// trading_day only narrows the partitions; executed_at is the condition.
+	rows, err := c.db.Query(ctx,
+		`SELECT to_char(trading_day, 'YYYY-MM-DD'), trade_id, order_id, side, partner_id
+		   FROM client_trades
+		  WHERE NOT ack
+		    AND trading_day >= CURRENT_DATE - 2
+		    AND executed_at > NOW() - make_interval(secs => $1)
+		  ORDER BY executed_at, trade_id`, ackWindow.Seconds())
+	if err != nil {
+		log.Printf("fx-sdk: query unacked trades: %v\n", err)
+		return nil
+	}
+	missed, err := pgx.CollectRows(rows, pgx.RowToStructByPos[missedAck])
+	if err != nil {
+		log.Printf("fx-sdk: query unacked trades: %v\n", err)
+		return nil
+	}
+	for _, m := range missed {
+		if err := send(&forexv1.TradeRequest{
+			Side:       &m.Side,
+			TradeId:    &m.TradeId,
+			TradingDay: &m.TradingDay,
+			PartnerId:  &m.PartnerId,
+		}); err != nil {
+			return err
+		}
+		c.markAcked(ctx, m.TradingDay, m.TradeId, m.OrderId)
+	}
+	return nil
+}
+
+// markAcked records that the trade's ack was sent to the Core.
+func (c *Client) markAcked(ctx context.Context, tradingDay string, tradeId, orderId int64) {
+	if _, err := c.db.Exec(ctx,
+		"UPDATE client_trades SET ack = TRUE, updated_at = NOW() WHERE trading_day = $1 AND trade_id = $2 AND order_id = $3",
+		tradingDay, tradeId, orderId); err != nil {
+		log.Printf("fx-sdk: mark trade ack trade_id=%d: %v\n", tradeId, err)
 	}
 }
 
