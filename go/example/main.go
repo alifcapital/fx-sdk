@@ -222,7 +222,10 @@ func main() {
 
 	// 1. Подаём небольшой лимитный ордер на покупку USD/TJS по 9.31. OrderType
 	// не задан, и SDK трактует это как v1.LimitOrder.
-	submitted, err := client.SubmitOrder(ctx, &v1.SubmitOrderParams{
+	//
+	// CreateOrder только записывает ордер в client_orders и возвращает ref_id;
+	// в Core ничего не уходит.
+	created, err := client.CreateOrder(ctx, &v1.SubmitOrderParams{
 		Side:             v1.Buy,
 		Segment:          segment,
 		PartnerId:        *partnerId,
@@ -235,25 +238,13 @@ func main() {
 		Account:          acc,
 		Fee:              fee,
 	})
-	switch {
-	case errors.Is(err, v1.ErrOrderOutcomeUnknown):
-		// Запрос ушёл, ответа нет: ордер может существовать. Блокировку держать,
-		// заново не подавать — придут стримы или ReconcileOrders.
-		log.Printf("submit: outcome unknown, keep the funds reserved: ref_id=%d order_day=%s: %v",
-			submitted.RefId, submitted.OrderDay, err)
-	case err != nil:
-		// Любая другая ошибка: этим вызовом ордер не создан — блокировку снять.
-		log.Printf("submit: order not created, release the funds: %v", err)
-	default:
-		// Status говорит только «принят» (Pending) или «нет» (Rejected, Failed):
-		// исполнение придёт сделками в handleTrade, истечение — событием в
-		// handleOrderEvent. При отказе блокировку можно снять сразу.
-		log.Printf("submitted: ref_id=%d order_id=%d order_day=%s status=%d cause=%q",
-			submitted.RefId, submitted.OrderId, submitted.OrderDay, submitted.Status, submitted.Cause)
-		if submitted.Status == v1.Rejected || submitted.Status == v1.Failed {
-			log.Printf("  order not accepted: release the reserved funds now")
-		}
+	if err != nil {
+		log.Fatalf("create order: %v", err)
 	}
+	// Здесь приложение блокирует средства клиента в АБС под created.RefId. Если
+	// АБС отказала — client.CloseOrder вместо SendOrder.
+	submitted, err := client.SendOrder(ctx, created.RefId, created.OrderDay)
+	logSendResult("limit order", created.RefId, submitted, err)
 
 	// 1b. Подаём рыночный ордер. У него нет LimitRate — цену определяет стакан,
 	// а всё, что нельзя исполнить сразу, отменяется, а не остаётся в стакане.
@@ -262,7 +253,7 @@ func main() {
 	// CancelledPartially (или Cancelled, если не исполнилось ничего) в
 	// handleOrderEvent.
 	if *market {
-		mkt, err := client.SubmitOrder(ctx, &v1.SubmitOrderParams{
+		created, err := client.CreateOrder(ctx, &v1.SubmitOrderParams{
 			Side:         v1.Sell,
 			Segment:      segment,
 			PartnerId:    *partnerId,
@@ -274,17 +265,11 @@ func main() {
 			Account:      acc,
 			Fee:          fee,
 		})
-		switch {
-		case errors.Is(err, v1.ErrOrderOutcomeUnknown):
-			log.Printf("market submit: outcome unknown, keep the funds reserved: ref_id=%d: %v", mkt.RefId, err)
-		case err != nil:
-			log.Printf("market submit: order not created, release the funds: %v", err)
-		default:
-			// Only "accepted" here: fills arrive in handleTrade, the cancelled
-			// remainder as an order event in handleOrderEvent.
-			log.Printf("market submitted: ref_id=%d order_day=%s status=%d cause=%q",
-				mkt.RefId, mkt.OrderDay, mkt.Status, mkt.Cause)
+		if err != nil {
+			log.Fatalf("create market order: %v", err)
 		}
+		mkt, err := client.SendOrder(ctx, created.RefId, created.OrderDay)
+		logSendResult("market order", created.RefId, mkt, err)
 	}
 
 	// 2. Фильтруем ордера клиента. ClientID обязателен; если OrderDayFrom/To
@@ -328,7 +313,7 @@ func main() {
 	}
 
 	// 4. Отменяем открытый ордер. CancelOrder нужен order_id из Core: его
-	// возвращает SubmitOrder (и он хранится в client_orders.order_id), но здесь
+	// возвращает SendOrder (и он хранится в client_orders.order_id), но здесь
 	// для примера запрашиваем открытые ордера клиента через FilterClientOrders
 	// и отменяем первый из них.
 	if *cancel {
@@ -431,5 +416,47 @@ func handleOrderEvent(event *v1.OrderEvent) {
 		event.RefId, event.OrderDay, event.EventType, event.EventTimestamp, event.RemainingQuantity)
 	if amount, release := event.GetReleaseAmount(); release {
 		log.Printf("  release reserved funds: %s (order %s/%d)", amount, event.OrderDay, event.RefId)
+	}
+}
+
+// logSendResult показывает, что делать с блокировкой средств при каждом ответе
+// SendOrder. В своём приложении вместо log — ваши действия.
+func logSendResult(name string, refId int64, res *v1.SubmitOrderResult, err error) {
+	// Сначала ошибки: при них res может быть nil.
+	switch {
+	case err == nil:
+	case errors.Is(err, v1.ErrOrderNotAccepted):
+		// Core отказал до сохранения (ключ, права, неверный запрос): ордера нет.
+		log.Printf("%s ref_id=%d: refused, release the funds: %v", name, refId, err)
+		return
+	case errors.Is(err, v1.ErrOrderOutcomeUnknown):
+		// Запрос ушёл, ответа нет: ордер может существовать. Заново не подавать,
+		// решат стримы или ReconcileOrders.
+		log.Printf("%s ref_id=%d: outcome unknown, keep the funds reserved: %v", name, refId, err)
+		return
+	case errors.Is(err, v1.ErrOrderNotSendable):
+		// Уже отправлен, закрыт или не существует: смотреть client_orders.
+		log.Printf("%s ref_id=%d: already sent or closed, keep the funds reserved: %v", name, refId, err)
+		return
+	default:
+		// Локальная база или неверный order_day: ничего не отправлено, SendOrder
+		// можно повторить.
+		log.Printf("%s ref_id=%d: nothing sent, keep the funds reserved: %v", name, refId, err)
+		return
+	}
+
+	switch res.Status {
+	case v1.Pending, v1.Duplicate:
+		// Принят (Duplicate — Core уже получил его раньше). Исполнение придёт
+		// сделками в handleTrade, истечение и отмена — в handleOrderEvent.
+		log.Printf("%s ref_id=%d: accepted, keep the funds reserved: order_id=%d order_day=%s",
+			name, refId, res.OrderId, res.OrderDay)
+	case v1.Rejected, v1.Failed:
+		// Не принят: Rejected — проверкой, Failed — сбой стакана в Core.
+		log.Printf("%s ref_id=%d: not accepted, release the funds: status=%d cause=%q",
+			name, refId, res.Status, res.Cause)
+	default:
+		// Неизвестный статус — как неизвестный результат.
+		log.Printf("%s ref_id=%d: unexpected status %d, keep the funds reserved", name, refId, res.Status)
 	}
 }

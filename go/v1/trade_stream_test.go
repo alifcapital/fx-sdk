@@ -133,6 +133,57 @@ func TestSlowHandlerDoesNotDelayAcks(t *testing.T) {
 	<-done
 }
 
+// A trade stored but not acked, because the process went down in between, is
+// acked as soon as the next stream opens — once, and only while the Core is
+// still waiting for it.
+func TestMissedAcksAreSentOnConnect(t *testing.T) {
+	pool := testPool(t)
+	seedOrder(t, pool, 1, reconPartner, Pending, "100", time.Minute)
+	insert := func(id int64, age time.Duration, acked bool) {
+		t.Helper()
+		at := time.Now().Add(-age)
+		if _, err := pool.Exec(t.Context(),
+			`INSERT INTO client_trades (executed_at, trading_day, trade_id, order_id, ref_id, side,
+			                            filled_quantity, execution_rate, partner_id, client_id, ack, settled)
+			 VALUES ($1, $2, $3, 1, 1, 2, 10, 10, $4, 'client', $5, TRUE)`,
+			at, at.Format(time.DateOnly), id, reconPartner, acked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(1, 14*time.Minute, false)
+	insert(2, time.Minute, false)
+	insert(3, time.Minute, true)     // acked already
+	insert(4, 16*time.Minute, false) // the Core has stopped waiting
+
+	connect := func() []*forexv1.TradeRequest {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream := &tradeStream{ctx: ctx, trades: make(chan *forexv1.TradeResponse), got: make(chan struct{}, 16)}
+		c := &Client{db: pool, trade: &tradeCore{stream: stream}, baseDelay: time.Minute, maxDelay: time.Minute}
+		done := make(chan error, 1)
+		go func() { done <- c.SubscribeTrades(ctx, nil) }()
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+		<-done
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		return stream.acks
+	}
+
+	acks := connect()
+	if len(acks) != 2 || acks[0].GetTradeId() != 1 || acks[1].GetTradeId() != 2 {
+		t.Fatalf("acks = %v, want trades 1 and 2", acks)
+	}
+	want := time.Now().Add(-time.Minute).Format(time.DateOnly)
+	if a := acks[1]; a.GetSide() != 2 || a.GetPartnerId() != reconPartner || a.GetTradingDay() != want {
+		t.Errorf("ack = %v, want side 2, partner %s, day %s", a, reconPartner, want)
+	}
+	if again := connect(); len(again) != 0 {
+		t.Errorf("acks on the next stream = %v, want none", again)
+	}
+}
+
 // A stream with no trades still sends something now and then, so the load
 // balancer does not close it as idle; and what it sends is an empty request,
 // which the Core takes for a heartbeat rather than an ack.
@@ -145,7 +196,7 @@ func TestQuietTradeStreamSendsHeartbeats(t *testing.T) {
 		trades: make(chan *forexv1.TradeResponse),
 		got:    make(chan struct{}, 16),
 	}
-	c := &Client{trade: &tradeCore{stream: stream}, heartbeatEvery: 10 * time.Millisecond,
+	c := &Client{db: testPool(t), trade: &tradeCore{stream: stream}, heartbeatEvery: 10 * time.Millisecond,
 		baseDelay: time.Millisecond, maxDelay: time.Millisecond}
 
 	done := make(chan error, 1)

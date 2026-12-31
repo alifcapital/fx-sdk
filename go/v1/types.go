@@ -65,6 +65,12 @@ var (
 	// non-nil result with RefId and OrderDay alongside this error, so the
 	// caller can tie what arrives later to this submission.
 	ErrOrderOutcomeUnknown = errors.New("fx-sdk: неизвестно, принят ли ордер")
+	// ErrOrderNotSendable is returned by SendOrder when there is no unsent order
+	// under the given ref_id and order_day: it was already sent or closed, or
+	// never existed; and by CloseOrder when there is no such order at all.
+	// Nothing was sent or changed. It is not a reason to release the reserved
+	// funds.
+	ErrOrderNotSendable = errors.New("fx-sdk: ордер не найден, уже отправлен или закрыт")
 )
 
 // Side represents the order direction.
@@ -121,7 +127,8 @@ const (
 	CrossPartner TradeType = 3
 )
 
-// SubmitOrderParams contains the parameters for submitting a new order.
+// SubmitOrderParams contains the parameters of a new order, for CreateOrder and
+// the deprecated SubmitOrder.
 // The SDK derives ref_id and order_day automatically from the local DB insert.
 type SubmitOrderParams struct {
 	Side         Side
@@ -146,7 +153,13 @@ type SubmitOrderParams struct {
 	CounterpartySegment Segment
 }
 
-// SubmitOrderResult contains the result of a submitted order.
+// CreateOrderResult identifies an order stored by CreateOrder and not yet sent.
+type CreateOrderResult struct {
+	RefId    int64  // local client_orders.ref_id; trades and order events carry it
+	OrderDay string // YYYY-MM-DD; value of the local client_orders.order_day column
+}
+
+// SubmitOrderResult contains the Core's answer to a sent order.
 type SubmitOrderResult struct {
 	RefId    int64  // local client_orders.id used as ref_id (idempotency key); stringified on the wire
 	OrderId  int64  // Core order id, the one CancelOrder takes; 0 if rejected before the Core saved it
@@ -166,7 +179,7 @@ type CancelOrderParams struct {
 	OrderDay  string
 }
 
-// CancelOrderResult contains the result of a cancelled order.
+// CancelOrderResult contains the result of CancelOrder and CloseOrder.
 type CancelOrderResult struct {
 	Success           bool
 	RemainingQuantity string      // remaining qty at cancellation, for fund release
